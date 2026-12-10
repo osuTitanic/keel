@@ -8,7 +8,7 @@ boto3<2
 psycopg[binary]==3.3.9
 fastapi==0.165.2
 uvicorn==0.55.0
-bcrypt==5.0.0
+bcrypt==5.1.0
 python-multipart==0.0.34
 pillow==13.0.0
 email-validator==2.4.0

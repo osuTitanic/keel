@@ -68,7 +68,9 @@ COPY . .
 RUN python -m compileall -q /usr/local/lib/python3.14/site-packages app
 
 RUN mkdir -p /keel/.data && \
-    chown sailor:sailor /keel/.data
+    mkdir -p /keel/logs/ && \
+    chown sailor:sailor /keel/.data && \
+    chown sailor:sailor /keel/logs/
 
 USER sailor:sailor
 

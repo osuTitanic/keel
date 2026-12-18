@@ -9,7 +9,6 @@ from redis import Redis
 from fastapi import Header, Depends
 from hashlib import md5
 
-import asyncio
 import secrets
 import bcrypt
 import json
@@ -19,9 +18,6 @@ import jwt
 WEBSITE_SESSION_COOKIE_NAME = "titanic_session"
 TOKEN_TYPE_REFRESH = "refresh"
 TOKEN_TYPE_ACCESS = "access"
-
-def session_key(token_id: str) -> str:
-    return f"authentication:session:{token_id}"
 
 def generate_token(
     user: "DBUser",
@@ -70,21 +66,35 @@ def validate_token(token: str, token_type: str | None = None) -> dict | None:
 
     return data
 
-async def validate_website_session(session_id: str, redis: RedisAsync) -> dict | None:
-    if not session_id or redis is None:
+async def validate_website_session(token: str, redis: RedisAsync) -> dict | None:
+    if not token or redis is None:
         return None
 
-    payload = await redis.get(f"authentication:website:{session_id}")
+    resolved = resolve_website_session(token)
+    if not resolved:
+        return None
+
+    user_id, session_id = resolved
+    payload = await redis.hget(f"authentication:website:{user_id}", session_id)
 
     if not payload:
         return None
+
+    if isinstance(payload, bytes):
+        payload = payload.decode()
 
     try:
         data = json.loads(payload)
     except (TypeError, ValueError):
         return None
 
-    if time.time() > data["expires_at"]:
+    if not isinstance(data, dict):
+        return None
+
+    if data.get("user_id") != user_id or data.get("id") != session_id:
+        return None
+
+    if time.time() > data.get("expires_at", 0):
         return None
 
     return data
@@ -93,12 +103,24 @@ def session_from_claims(claims: dict | None) -> dict | None:
     if not claims:
         return None
 
-    if claims['type'] not in (TOKEN_TYPE_ACCESS, TOKEN_TYPE_REFRESH):
+    if claims.get('type') not in (TOKEN_TYPE_ACCESS, TOKEN_TYPE_REFRESH):
+        return None
+
+    user_id = claims.get('id')
+    token_id = claims.get('jti')
+
+    if not isinstance(user_id, int):
+        return None
+
+    if isinstance(user_id, bool):
+        return None
+
+    if not token_id or user_id <= 0:
         return None
 
     return {
-        'token_id': claims['jti'],
-        'user_id': claims['id'],
+        'token_id': token_id,
+        'user_id': user_id,
         'source': claims['source'],
         'type': claims['type'],
         'issued_at': claims['iat'],
@@ -145,16 +167,18 @@ def upsert_api_session(claims: dict | None, redis: Redis, now: int | None = None
         return None
 
     now = int(time.time()) if now is None else now
-    ttl = session['expiry'] - now
+    ttl = int(session['expiry'] - now)
 
     if ttl <= 0:
         return None
 
-    redis.setex(
-        session_key(session['token_id']),
-        ttl,
-        json.dumps(session)
-    )
+    key = f"authentication:session:{session['user_id']}"
+
+    with redis.pipeline(transaction=True) as pipe:
+        pipe.hset(key, session['token_id'], json.dumps(session))
+        pipe.hexpire(key, ttl, session['token_id'])
+        pipe.execute()
+
     return session
 
 def validate_api_session(claims: dict | None, redis: Redis, now: int | None = None) -> bool:
@@ -166,7 +190,11 @@ def validate_api_session(claims: dict | None, redis: Redis, now: int | None = No
     if now > session['expiry']:
         return False
 
-    payload = redis.get(session_key(session['token_id']))
+    payload = redis.hget(
+        f"authentication:session:{session['user_id']}",
+        session['token_id']
+    )
+
     if not payload:
         return False
 
@@ -174,7 +202,7 @@ def validate_api_session(claims: dict | None, redis: Redis, now: int | None = No
         payload = payload.decode()
 
     try:
-        stored = json.loads(payload)
+        stored = json.loads(payload) # type: ignore
     except (TypeError, ValueError):
         return False
 
@@ -192,9 +220,16 @@ async def validate_api_session_async(claims: dict | None, redis: RedisAsync, now
     if now > session['expiry']:
         return False
 
-    payload = await redis.get(session_key(session['token_id']))
+    payload = await redis.hget(
+        f"authentication:session:{session['user_id']}",
+        session['token_id']
+    )
+
     if not payload:
         return False
+
+    if isinstance(payload, bytes):
+        payload = payload.decode()
 
     try:
         stored = json.loads(payload)
@@ -211,7 +246,29 @@ def delete_api_session(claims: dict | None, redis: Redis) -> bool:
     if not session:
         return False
 
-    return bool(redis.delete(session_key(session['token_id'])))
+    success = redis.hdel(f"authentication:session:{session['user_id']}", session['token_id'])
+    return bool(success)
+
+def delete_api_sessions(user_id: int, redis: Redis) -> bool:
+    if user_id <= 0:
+        return False
+
+    success = redis.delete(f"authentication:session:{user_id}")
+    return bool(success)
+
+def delete_website_session(user_id: int, session_id: str, redis: Redis) -> bool:
+    if user_id <= 0 or not session_id:
+        return False
+
+    success = redis.hdel(f"authentication:website:{user_id}", session_id)
+    return bool(success)
+
+def delete_website_sessions(user_id: int, redis: Redis) -> bool:
+    if user_id <= 0:
+        return False
+
+    success = redis.delete(f"authentication:website:{user_id}")
+    return bool(success)
 
 def validate_refresh_token(token: str, redis: Redis, now: int | None = None) -> dict | None:
     claims = validate_token(token)
@@ -239,6 +296,20 @@ async def validate_api_token(token: str, redis: RedisAsync, now: int | None = No
         return claims
 
     return None
+
+def resolve_website_session(token: str) -> tuple[int, str] | None:
+    if not token or ":" not in token:
+        return None
+
+    raw_user_id, session_id = token.split(":", 1)
+
+    if not raw_user_id or not session_id:
+        return None
+
+    if not raw_user_id.isdigit():
+        return None
+
+    return int(raw_user_id), session_id
 
 def password_authentication(password: str, bcrypt_hash: str) -> bool:
     return md5_authentication(

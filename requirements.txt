@@ -7,7 +7,7 @@ sendgrid==6.12.5
 boto3<2
 psycopg[binary]==3.3.10
 fastapi==0.168.3
-uvicorn==0.57.0
+uvicorn==0.58.0
 bcrypt==5.1.0
 python-multipart==0.0.36
 pillow==13.0.0

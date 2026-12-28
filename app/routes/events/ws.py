@@ -1,11 +1,12 @@
 
 from fastapi.websockets import WebSocketDisconnect, WebSocketState
 from fastapi import APIRouter, WebSocket
-from redis.asyncio.client import PubSub
+from redis.asyncio import Redis as RedisAsync
 from app.security import require_login
-from typing import Any, Tuple, Dict
+from typing import Any, Tuple, Dict, Set
 from app.utils import requires
 
+import asyncio
 import logging
 import json
 import app
@@ -21,10 +22,31 @@ async def event_websocket(websocket: WebSocket):
     # Close existing unused database session
     websocket.state.db.close()
 
+    # TODO: Instead of opening one redis connection per request,
+    #       we'd want to have a shared broadcaster of some sort
+    #       to avoid filling up the redis connection pool
+
+    pubsub = app.session.redis_async.pubsub()
+    queue = pubsub.subscribe()
+
+    sender_task = asyncio.create_task(event_sender(websocket, queue))
+    receiver_task = asyncio.create_task(disconnect_watcher(websocket))
+
     try:
-        pubsub = app.session.redis_async.pubsub()
-        await pubsub.subscribe("bancho:events")
-        await event_listener(websocket, pubsub)
+        done, pending = await asyncio.wait(
+            (sender_task, receiver_task),
+            return_when=asyncio.FIRST_COMPLETED
+        )
+
+        for task in pending:
+            task.cancel()
+
+        await asyncio.gather(*pending, return_exceptions=True)
+
+        for task in done:
+            exc = task.exception()
+            if exc is not None:
+                raise exc
     except WebSocketDisconnect:
         pass
     except RuntimeError:
@@ -33,48 +55,33 @@ async def event_websocket(websocket: WebSocket):
     except Exception as e:
         logger.error(f"Error in event connection: {e}", exc_info=True)
     finally:
-        await pubsub.unsubscribe("bancho:events")
-        await pubsub.close()
+        for task in (sender_task, receiver_task):
+            if not task.done():
+                task.cancel()
 
-        if websocket.application_state == WebSocketState.CONNECTED:
-            await websocket.close()
-
-async def event_listener(websocket: WebSocket, pubsub: PubSub) -> None:
-    while True:
-        response = await pubsub.get_message(
-            ignore_subscribe_messages=True,
-            timeout=None
+        await asyncio.gather(
+            sender_task, receiver_task,
+            return_exceptions=True,
         )
 
-        if response is None:
-            continue
+        pubsub.unsubscribe(queue)
 
-        decoded = decode_event(response["data"])
+        if websocket.application_state == WebSocketState.CONNECTED:
+            await ensure_ws_closed(websocket)
 
-        if decoded is None:
-            continue
-
-        event_name, args, kwargs = decoded
-
-        if event_name != "bancho_event":
-            continue
-
-        await handle_response(websocket, *args, **kwargs)
-
-async def handle_response(
-    websocket: WebSocket,
+def format_event(
     user_id: int,
     mode: int | None,
     type: int,
     data: dict,
     is_announcement: bool = False
-) -> None:
-    await websocket.send_json({
+) -> dict:
+    return {
         "user_id": user_id,
         "mode": mode,
         "type": type,
         "data": data
-    })
+    }
 
 def decode_event(data: Any) -> Tuple[str, Tuple, Dict] | None:
     """Decode an event payload from pubsub safely."""
@@ -100,3 +107,20 @@ def decode_event(data: Any) -> Tuple[str, Tuple, Dict] | None:
         return None
 
     return name, tuple(args), kwargs
+
+async def event_sender(websocket: WebSocket, queue: asyncio.Queue[dict]) -> None:
+    while True:
+        payload = await queue.get()
+        await websocket.send_json(payload)
+
+async def disconnect_watcher(websocket: WebSocket) -> None:
+    while True:
+        message = await websocket.receive()
+        if message.get("type") == "websocket.disconnect":
+            return
+
+async def ensure_ws_closed(websocket: WebSocket) -> None:
+    try:
+        await websocket.close()
+    except (WebSocketDisconnect, RuntimeError):
+        pass

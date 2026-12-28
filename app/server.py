@@ -1,4 +1,5 @@
 
+from app.routes.events.ws import broadcaster as event_broadcaster
 from app.routes import router as BaseRouter
 from contextlib import asynccontextmanager
 from fastapi.responses import JSONResponse
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI):
     session.database.engine.dispose()
     session.redis.close()
     session.redis.connection_pool.disconnect()
+    await event_broadcaster.stop()
     await session.redis_async.aclose()
     await session.redis_async.connection_pool.disconnect()
 

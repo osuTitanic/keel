@@ -1,10 +1,10 @@
 
+from .ws_broadcaster import EventBroadcaster
 from fastapi.websockets import WebSocketDisconnect, WebSocketState
 from fastapi import APIRouter, WebSocket
-from redis.asyncio import Redis as RedisAsync
 from app.security import require_login
-from typing import Any, Tuple, Dict, Set
 from app.utils import requires
+
 
 import asyncio
 import logging
@@ -14,6 +14,11 @@ import app
 router = APIRouter()
 logger = logging.getLogger("ws")
 
+broadcaster = EventBroadcaster(
+    redis=app.session.redis_async,
+    channel=app.session.events.name,
+)
+
 @router.websocket("/ws", dependencies=[require_login])
 @requires("bancho.events.view")
 async def event_websocket(websocket: WebSocket):
@@ -22,13 +27,7 @@ async def event_websocket(websocket: WebSocket):
     # Close existing unused database session
     websocket.state.db.close()
 
-    # TODO: Instead of opening one redis connection per request,
-    #       we'd want to have a shared broadcaster of some sort
-    #       to avoid filling up the redis connection pool
-
-    pubsub = app.session.redis_async.pubsub()
-    queue = pubsub.subscribe()
-
+    queue = broadcaster.subscribe()
     sender_task = asyncio.create_task(event_sender(websocket, queue))
     receiver_task = asyncio.create_task(disconnect_watcher(websocket))
 
@@ -63,50 +62,10 @@ async def event_websocket(websocket: WebSocket):
             sender_task, receiver_task,
             return_exceptions=True,
         )
-
-        pubsub.unsubscribe(queue)
+        await broadcaster.unsubscribe(queue)
 
         if websocket.application_state == WebSocketState.CONNECTED:
             await ensure_ws_closed(websocket)
-
-def format_event(
-    user_id: int,
-    mode: int | None,
-    type: int,
-    data: dict,
-    is_announcement: bool = False
-) -> dict:
-    return {
-        "user_id": user_id,
-        "mode": mode,
-        "type": type,
-        "data": data
-    }
-
-def decode_event(data: Any) -> Tuple[str, Tuple, Dict] | None:
-    """Decode an event payload from pubsub safely."""
-    try:
-        payload = json.loads(data)
-    except (TypeError, json.JSONDecodeError) as e:
-        return None
-
-    if not isinstance(payload, dict):
-        return None
-
-    name = payload.get('event')
-    args = payload.get('args', [])
-    kwargs = payload.get('kwargs', {})
-
-    if not isinstance(name, str):
-        return None
-
-    if not isinstance(args, (list, tuple)):
-        return None
-
-    if not isinstance(kwargs, dict):
-        return None
-
-    return name, tuple(args), kwargs
 
 async def event_sender(websocket: WebSocket, queue: asyncio.Queue[dict]) -> None:
     while True:

@@ -6,26 +6,37 @@ from .common.database import Postgres
 from .common.storage import Storage
 from .common.config import Config
 
+from redis.asyncio import BlockingConnectionPool as AsyncBlockingConnectionPool
 from redis.asyncio import Redis as RedisAsync
+from redis import BlockingConnectionPool, Redis
 from requests import Session
-from redis import Redis
 
 import logging
 import time
 
 config = Config() # type: ignore
 database = Postgres(config)
-storage = Storage(config)
 
 redis = Redis(
-    config.REDIS_HOST,
-    config.REDIS_PORT
+    connection_pool=BlockingConnectionPool(
+        host=config.REDIS_HOST,
+        port=config.REDIS_PORT,
+        password=config.REDIS_PASS,
+        max_connections=config.REDIS_POOL_SIZE,
+        timeout=config.REDIS_POOL_TIMEOUT
+    )
 )
 redis_async = RedisAsync(
-    host=config.REDIS_HOST,
-    port=config.REDIS_PORT,
-    decode_responses=True
+    connection_pool=AsyncBlockingConnectionPool(
+        host=config.REDIS_HOST,
+        port=config.REDIS_PORT,
+        password=config.REDIS_PASS,
+        decode_responses=True,
+        max_connections=config.REDIS_POOL_SIZE,
+        timeout=config.REDIS_POOL_TIMEOUT
+    )
 )
+storage = Storage(config, cache=redis)
 events = EventQueue(
     name='bancho:events',
     connection=redis

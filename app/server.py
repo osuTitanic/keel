@@ -29,7 +29,9 @@ async def lifespan(app: FastAPI):
     yield
     session.database.engine.dispose()
     session.redis.close()
-    await session.redis_async.close()
+    session.redis.connection_pool.disconnect()
+    await session.redis_async.aclose()
+    await session.redis_async.connection_pool.disconnect()
 
 api = FastAPI(
     title='Titanic! API',

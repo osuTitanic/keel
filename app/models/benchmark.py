@@ -25,6 +25,7 @@ class BenchmarkHardware(BaseModel):
     client_architecture: str | None = None
 
     cpu: str | None = None
+    cpu_speed: int | None = None
     cores: int | None = None
     threads: int | None = None
     gpu: str | None = None
@@ -99,6 +100,16 @@ class BenchmarkHardware(BaseModel):
 
         if not isinstance(value, int) or value <= 0:
             raise ValueError("Cores/Threads must be positive integers")
+
+        return value
+
+    @field_validator('cpu_speed', mode='before')
+    def validate_cpu_speed(cls, value):
+        if value is None:
+            return value
+
+        if not isinstance(value, int) or value <= 0 or value > 20_000:
+            raise ValueError("CPU speed must be between 1 and 20000 MHz")
 
         return value
 

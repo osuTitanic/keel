@@ -96,7 +96,7 @@ class BenchmarkHardware(BaseModel):
     @field_validator('cores', 'threads', mode='before')
     def validate_cores_and_threads(cls, value, field):
         # Clients send 0 when hardware info is turned off
-        if value is None or value == 0:
+        if not value:
             return None
 
         if not isinstance(value, int) or value <= 0:
